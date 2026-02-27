@@ -27,7 +27,7 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
     would run within its own "sandbox" process. It receives environment updates
     and sends actions back.
     """
-    print(f"[Sandbox {entity_id}] Process started.")
+    print(f"[Sandbox {entity_id}] Process started. Entity type string received: {entity_type_str}")
 
     # Reconstruct a local, simplified view of the environment and agent
     # In a true sandbox, the agent wouldn't have direct access to the full environment object.
@@ -187,6 +187,7 @@ class SandboxManager:
         agent_local_queue = multiprocessing.Queue() # For main env to send messages to this agent
 
         entity_type_str = entity_type.name # Pass string to sandbox process
+        print(f"[SandboxManager] Spawning {entity_id} with entity_type_str: {entity_type_str}")
 
         process = multiprocessing.Process(
             target=agent_sandbox_process,
@@ -197,12 +198,12 @@ class SandboxManager:
 
         # Add the entity object to the main environment's registry immediately
         # (its decision-making will be handled by the sandbox process)
-        if entity_type == CellOccupantType.AINENO_AGENT:
+        if entity_type.name == "AINENO_AGENT":
             entity_obj = AinekoAgent(entity_id, genotype, initial_coords)
-        elif entity_type == CellOccupantType.ADVERSARY_AGENT:
+        elif entity_type.name == "ADVERSARY_AGENT":
             entity_obj = AdversaryAgent(entity_id, genotype, initial_coords)
         else:
-            print(f"Unknown entity type {entity_type} for spawning.")
+            print(f"Unknown entity type {entity_type.name} for spawning.")
             process.terminate()
             return False
 
@@ -271,7 +272,8 @@ class SandboxManager:
                 message = ""
                 if method == "move_entity":
                     success = self.environment.move_entity(msg.payload["entity_id"], msg.payload["new_coords"])
-                    entity_obj.current_coords = msg.payload["new_coords"] # Update orchestrator's view immediately
+                    if success:
+                        entity_obj.current_coords = msg.payload["new_coords"] # Update orchestrator's view immediately
                 elif method == "resolve_combat":
                     success, message = self.environment.resolve_combat(msg.payload["attacker_id"], msg.payload["defender_id"])
                     # If defender was defeated, it's removed by environment, so we need to terminate its sandbox

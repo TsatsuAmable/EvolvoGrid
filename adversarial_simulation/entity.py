@@ -78,61 +78,110 @@ class AinekoAgent(Entity):
         # This is where the sophisticated decision-making based on graph memory would come in.
         # For this basic implementation, we'll use a simplified planning approach.
 
-        # 1. Check for immediate threats (adversaries)
-        threat_detected = False
-        for coords, cell_state in surroundings.items():
-            if cell_state['occupant'] == CellOccupantType.ADVERSARY_AGENT:
-                print(f"Aineko {self.entity_id} detected adversary at {coords}")
-                # Log event to memory
-                self.action_api.log_event_to_memory("threat_detected", {"coords": coords, "threat_id": cell_state['entity_id']})
-                # Attempt to attack if in range, or move away
-                target_entity_id = cell_state['entity_id']
-                if np.linalg.norm(np.array(self.current_coords) - np.array(coords)) <= 1.5: # Adjacent or same cell
-                    self.action_api.attack(target_entity_id)
-                else: # Move towards adversary to engage
-                    dx = coords[0] - self.current_coords[0]
-                    dy = coords[1] - self.current_coords[1]
-                    dz = coords[2] - self.current_coords[2]
-                    direction = (np.sign(dx), np.sign(dy), np.sign(dz))
-                    self.action_api.move(direction)
-                threat_detected = True
-                break
+    def decide_and_act(self, environment):
+        if not self.perception_api or not self.action_api:
+            print(f"APIs not set up for {self.entity_id}")
+            return
 
-        if threat_detected:
-            return # Action taken, move to next tick
+        perception_range = self.genotype.get('perception_range', 1)
+        surroundings = self.perception_api.get_surrounding_cells(perception_range)
+        my_state = self.perception_api.get_my_state()
 
-        # 2. Check for resources if resource level is low
-        if my_state['resource_level'] < self.genotype.get('resource_seeking_threshold', 50):
-            resource_found = False
+        # Aineko-specific sophisticated decision-making using LLM-driven planning
+        planned_action = self.action_api.plan_next_action(surroundings, my_state)
+
+        # Execute the planned action
+        action_type = planned_action.get("action")
+
+        if action_type == "attack_threat":
+            # Find the closest adversary in surroundings and attack
+            target_entity_id = None
+            target_coords = None
+            min_dist = float('inf')
             for coords, cell_state in surroundings.items():
-                if cell_state['occupant'] == CellOccupantType.RESOURCE_NODE and cell_state['resource_level'] > 0:
-                    print(f"Aineko {self.entity_id} detected resource at {coords}")
-                    self.action_api.log_event_to_memory("resource_found", {"coords": coords, "amount": cell_state['resource_level']})
-                    if np.linalg.norm(np.array(self.current_coords) - np.array(coords)) <= 1.5: # Adjacent or same cell
-                        self.action_api.consume_resource(coords)
-                    else: # Move towards resource
-                        dx = coords[0] - self.current_coords[0]
-                        dy = coords[1] - self.current_coords[1]
-                        dz = coords[2] - self.current_coords[2]
-                        direction = (np.sign(dx), np.sign(dy), np.sign(dz))
-                        if not self.action_api.move(direction):
-                             # If cannot move in desired direction, try a random one
-                            self.action_api.move(self._get_random_direction())
-                    resource_found = True
-                    break
-            if resource_found:
-                return # Action taken
+                if cell_state['occupant'] == CellOccupantType.ADVERSARY_AGENT:
+                    dist = np.linalg.norm(np.array(self.current_coords) - np.array(coords))
+                    if dist < min_dist:
+                        min_dist = dist
+                        target_entity_id = cell_state['entity_id']
+                        target_coords = coords
+            
+            if target_entity_id and min_dist <= 1.5: # Adjacent or same cell
+                self.action_api.attack(target_entity_id)
+                self.action_api.log_event_to_memory("action_attack", {"target_id": target_entity_id, "coords": target_coords})
+            elif target_coords: # Move towards adversary
+                dx = target_coords[0] - self.current_coords[0]
+                dy = target_coords[1] - self.current_coords[1]
+                dz = target_coords[2] - self.current_coords[2]
+                direction = (np.sign(dx), np.sign(dy), np.sign(dz))
+                if self.action_api.move(direction):
+                    self.action_api.log_event_to_memory("action_move_towards_threat", {"target_id": target_entity_id, "direction": direction})
+                else:
+                    self.action_api.move(self._get_random_direction())
+                    self.action_api.log_event_to_memory("action_move_random", {"reason": "blocked_towards_threat"})
 
-        # 3. If no immediate threats or resource needs, explore or reproduce
-        if my_state['resource_level'] > self.genotype.get('reproduction_threshold', 200):
+        elif action_type == "evade_threat":
+            # Move away from closest adversary
+            target_entity_id = None
+            target_coords = None
+            min_dist = float('inf')
+            for coords, cell_state in surroundings.items():
+                if cell_state['occupant'] == CellOccupantType.ADVERSARY_AGENT:
+                    dist = np.linalg.norm(np.array(self.current_coords) - np.array(coords))
+                    if dist < min_dist:
+                        min_dist = dist
+                        target_entity_id = cell_state['entity_id']
+                        target_coords = coords
+            
+            if target_coords:
+                # Calculate direction away from adversary
+                dx = self.current_coords[0] - target_coords[0]
+                dy = self.current_coords[1] - target_coords[1]
+                dz = self.current_coords[2] - target_coords[2]
+                direction = (np.sign(dx), np.sign(dy), np.sign(dz))
+                if self.action_api.move(direction):
+                    self.action_api.log_event_to_memory("action_evade_threat", {"direction": direction})
+                else:
+                    self.action_api.move(self._get_random_direction())
+                    self.action_api.log_event_to_memory("action_move_random", {"reason": "blocked_evade_threat"})
+            else: # If no threat, just explore
+                self.action_api.move(self._get_random_direction())
+                self.action_api.log_event_to_memory("action_explore", {"direction": "random"})
+
+        elif action_type == "move_and_consume":
+            target_coords = planned_action.get("target_coords")
+            if target_coords:
+                if np.linalg.norm(np.array(self.current_coords) - np.array(target_coords)) <= 1.5: # Adjacent or same cell
+                    self.action_api.consume_resource(target_coords)
+                    self.action_api.log_event_to_memory("action_consume_resource", {"coords": target_coords})
+                else: # Move towards resource
+                    dx = target_coords[0] - self.current_coords[0]
+                    dy = target_coords[1] - self.current_coords[1]
+                    dz = target_coords[2] - self.current_coords[2]
+                    direction = (np.sign(dx), np.sign(dy), np.sign(dz))
+                    if self.action_api.move(direction):
+                        self.action_api.log_event_to_memory("action_move_towards_resource", {"coords": target_coords, "direction": direction})
+                    else:
+                        self.action_api.move(self._get_random_direction())
+                        self.action_api.log_event_to_memory("action_move_random", {"reason": "blocked_towards_resource"})
+            else: # If no target, just explore
+                self.action_api.move(self._get_random_direction())
+                self.action_api.log_event_to_memory("action_explore", {"direction": "random"})
+
+        elif action_type == "reproduce":
             if self.action_api.reproduce(): # Signify intent to reproduce
-                print(f"Aineko {self.entity_id} signaled intent to reproduce.")
-                self.action_api.log_event_to_memory("reproduction_attempt", {"current_resource": my_state['resource_level']})
-                return
+                self.action_api.log_event_to_memory("action_reproduce_intent", {"current_resource": my_state['resource_level']})
+        
+        elif action_type == "explore_random":
+            self.action_api.move(self._get_random_direction())
+            self.action_api.log_event_to_memory("action_explore_random", {"direction": "random"})
 
-        # Default action: random movement if no other decision is made
-        self.action_api.move(self._get_random_direction())
-        self.action_api.log_event_to_memory("random_movement", {"from": self.current_coords, "to": self.current_coords})
+        else: # Default to random movement if LLM gives an unhandled action
+            self.action_api.move(self._get_random_direction())
+            self.action_api.log_event_to_memory("action_fallback_random", {"reason": "unhandled_llm_action", "llm_action": planned_action})
+
+        # Log current resource for Aineko to self-monitor
+        self.action_api.log_event_to_memory("self_state_update", {"resource_level": self.resource_level, "coords": self.current_coords})
 
 
 class AdversaryAgent(Entity):

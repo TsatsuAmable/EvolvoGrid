@@ -140,7 +140,10 @@ class SimulatedActionAPI(ActionAPI):
             current_coords[1] + direction_vector[1],
             current_coords[2] + direction_vector[2]
         )
-        return self.environment.move_entity(self.entity_id, new_coords)
+        success = self.environment.move_entity(self.entity_id, new_coords)
+        if success:
+            entity.current_coords = new_coords
+        return success
 
     def consume_resource(self, target_cell_coords: tuple):
         success, _ = self.environment.consume_resource_from_cell(self.entity_id, target_cell_coords)
@@ -198,18 +201,47 @@ class AinekoActionAPI(SimulatedActionAPI):
         """
         return self.memory_adapter.log_event(event_type, details)
 
-    def plan_next_action(self, current_perception: dict):
+    def plan_next_action(self, current_perception: dict, my_state: dict):
         """
         Aineko-specific: Uses its memory and current perception to plan its next complex action.
-        This would typically involve LLM interaction and graph reasoning.
-        :param current_perception: The current perceived state from get_surrounding_cells and get_my_state.
+        This involves formatting a prompt and using the MemoryAdapter to simulate LLM reasoning.
+        :param current_perception: The current perceived state from get_surrounding_cells.
+        :param my_state: The current state of the agent itself (from get_my_state).
         :return: A planned action (e.g., {"action": "move", "direction": (1,0,0)}).
         """
-        # Placeholder for complex planning using memory
         print(f"Aineko agent {self.entity_id} is planning its next action using its memory.")
-        # Example: if resources are low, plan to find resources
-        my_state = self.get_my_state()
-        if my_state.get('resource_level', 0) < 50:
-            return {"action": "find_resource"}
-        # For now, just return a default movement if no specific plan
-        return {"action": "move", "direction": (random.choice([-1, 0, 1]), random.choice([-1, 0, 1]), random.choice([-1, 0, 1]))}
+
+        # Construct a prompt for the simulated LLM
+        prompt_parts = []
+        prompt_parts.append(f"Agent {self.entity_id} current state: Resource Level: {my_state.get('resource_level', 0)}, Coords: {my_state.get('current_coords')}")
+        prompt_parts.append(f"Perceived surroundings: {current_perception}")
+        
+        # Add context from memory
+        recent_threats = self.memory_adapter.query_memory("recent threats")
+        if recent_threats:
+            prompt_parts.append(f"Recent memory of threats: {recent_threats}")
+        
+        recent_resources = self.memory_adapter.query_memory("recent resources")
+        if recent_resources:
+            prompt_parts.append(f"Recent memory of resources: {recent_resources}")
+            
+        current_strategies = self.memory_adapter.query_memory("current strategies")
+        if current_strategies:
+            prompt_parts.append(f"Current strategies: {current_strategies}")
+
+        # Basic decision guidance for the simulated LLM
+        if my_state.get('resource_level', 0) < my_state.get('genotype', {}).get('resource_seeking_threshold', 50):
+            prompt_parts.append("Agent resource level is low. Prioritize finding resources.")
+        elif any(cell['occupant'] == CellOccupantType.ADVERSARY_AGENT for cell in current_perception.values()):
+            prompt_parts.append("Adversary detected. Prioritize response to threat.")
+        elif my_state.get('resource_level', 0) >= my_state.get('genotype', {}).get('reproduction_threshold', 200):
+            prompt_parts.append("Agent has sufficient resources for reproduction. Consider reproducing.")
+        else:
+            prompt_parts.append("No immediate threats or resource needs. Consider exploration.")
+
+        full_prompt = "\n".join(prompt_parts)
+        
+        # Simulate LLM reasoning
+        planned_action = self.memory_adapter.simulate_llm_reasoning(full_prompt)
+        print(f"Agent {self.entity_id} planned action: {planned_action}")
+        return planned_action

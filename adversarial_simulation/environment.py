@@ -1,6 +1,10 @@
 import numpy as np
 import random
 from enum import Enum
+from collections import defaultdict
+
+# Assume SandboxManager is imported here after creation
+# from adversarial_simulation.sandbox_manager import SandboxManager # Will be imported later
 
 class CellOccupantType(Enum):
     EMPTY = 0
@@ -17,18 +21,35 @@ class Direction(Enum):
     WEST = (0, -1, 0)
     UP = (1, 0, 0)
     DOWN = (-1, 0, 0)
+    NORTH_EAST = (0, 1, 1)
+    NORTH_WEST = (0, -1, 1)
+    SOUTH_EAST = (0, 1, -1)
+    SOUTH_WEST = (0, -1, -1)
+    UP_NORTH = (1, 0, 1)
+    UP_SOUTH = (1, 0, -1)
+    UP_EAST = (1, 1, 0)
+    UP_WEST = (1, -1, 0)
+    DOWN_NORTH = (-1, 0, 1)
+    DOWN_SOUTH = (-1, 0, -1)
+    DOWN_EAST = (-1, 1, 0)
+    DOWN_WEST = (-1, -1, 0)
     # Add diagonal directions if needed
 
 class AdversarialEvolvoGrid:
     def __init__(self, size=(100, 100, 100), initial_resource_density=0.1, hazard_density=0.01):
         self.size = size
         self.grid = np.full(size, {'occupant': CellOccupantType.EMPTY, 'entity_id': None, 'resource_level': 0, 'env_factors': {}}, dtype=object)
-        self.entities = {} # entity_id -> entity_object
+        self.entities = {} # entity_id -> entity_object (these are the main orchestrator's view of entities)
         self.current_tick = 0
+        self.sandbox_manager = None # Will be initialized externally or passed in
+        self.pending_entity_removals = []
 
         self._initialize_resources(initial_resource_density)
         self._initialize_hazards(hazard_density)
         print(f"AdversarialEvolvoGrid initialized with size {size}")
+
+    def set_sandbox_manager(self, sm):
+        self.sandbox_manager = sm
 
     def _initialize_resources(self, density):
         num_cells = np.prod(self.size)
@@ -104,18 +125,27 @@ class AdversarialEvolvoGrid:
 
         self.entities[entity_id] = entity_obj
         self.set_cell_occupant(initial_coords, entity_obj.occupant_type, entity_id)
-        entity_obj.current_coords = initial_coords
-        print(f"Added entity {entity_id} ({entity_obj.occupant_type.name}) at {initial_coords}")
+        entity_obj.current_coords = initial_coords # Ensure the entity_obj in main env has correct coords
+        print(f"Added entity {entity_id} ({entity_obj.occupant_type.name}) at {initial_coords} to environment.")
         return True
 
     def remove_entity(self, entity_id):
         if entity_id in self.entities:
             entity_obj = self.entities.pop(entity_id)
-            if entity_obj.current_coords:
+            if entity_obj.current_coords and self.grid[entity_obj.current_coords]['entity_id'] == entity_id:
                 self.set_cell_occupant(entity_obj.current_coords, CellOccupantType.EMPTY, None)
-            print(f"Removed entity {entity_id}")
+            print(f"Removed entity {entity_id} from environment.")
             return True
         return False
+    
+    def enqueue_entity_for_removal(self, entity_id):
+        self.pending_entity_removals.append(entity_id)
+
+    def process_pending_entity_removals(self):
+        for entity_id in list(self.pending_entity_removals): # Iterate over a copy
+            if self.remove_entity(entity_id):
+                self.pending_entity_removals.remove(entity_id)
+
 
     def move_entity(self, entity_id, new_coords):
         if entity_id not in self.entities:
@@ -124,10 +154,17 @@ class AdversarialEvolvoGrid:
         entity = self.entities[entity_id]
         old_coords = entity.current_coords
 
-        if not self._is_valid_coords(new_coords) or \
-           self.grid[new_coords]['occupant'] != CellOccupantType.EMPTY:
-            print(f"Move failed for {entity_id}: new coordinates {new_coords} invalid or occupied.")
+        if not self._is_valid_coords(new_coords):
+            print(f"Move failed for {entity_id}: new coordinates {new_coords} are out of bounds.")
             return False
+        
+        # Check if target cell is occupied by another *active* entity
+        target_cell_state = self.grid[new_coords]
+        if target_cell_state['occupant'] != CellOccupantType.EMPTY and target_cell_state['entity_id'] is not None:
+             # Allow moving onto resource nodes or hazards, but not other agents
+             if target_cell_state['occupant'] not in [CellOccupantType.RESOURCE_NODE, CellOccupantType.HAZARD]:
+                print(f"Move failed for {entity_id}: cell {new_coords} already occupied by {target_cell_state['entity_id']}.")
+                return False
 
         # Clear old position
         self.set_cell_occupant(old_coords, CellOccupantType.EMPTY, None)
@@ -157,7 +194,7 @@ class AdversarialEvolvoGrid:
 
         if defender.resource_level <= 0:
             print(f"Entity {defender_id} defeated by {attacker_id}!")
-            self.remove_entity(defender_id)
+            self.enqueue_entity_for_removal(defender_id) # Mark for removal in next cleanup phase
             attacker.fitness_score += attacker.genotype.get('defeat_bonus', 100) # Reward attacker
             return True, f"{defender_id} defeated."
         return False, f"{defender_id} survived with {defender.resource_level} resources."
@@ -220,31 +257,32 @@ class AdversarialEvolvoGrid:
             damage = hazard_severity * entity.genotype.get('hazard_vulnerability', 1)
             entity.resource_level -= damage
             print(f"Entity {entity.entity_id} at {entity.current_coords} took {damage} damage from hazard. Remaining resource: {entity.resource_level}")
+            if entity.resource_level <= 0:
+                print(f"Entity {entity.entity_id} died from hazard damage.")
+                self.enqueue_entity_for_removal(entity.entity_id)
+
 
     def run_simulation_tick(self):
         self.current_tick += 1
-        print(f"\n--- Simulation Tick {self.current_tick} ---")
+        print(f"\n--- Simulation Tick {self.current_tick} (Orchestrator) ---")
 
+        # 1. Update environmental factors
         self.update_environmental_factors()
 
-        # Shuffle entities to avoid update order bias
-        entity_ids = list(self.entities.keys())
-        random.shuffle(entity_ids)
+        # 2. Process any pending messages from agents (perception/action requests)
+        # This will also update the main environment's entity objects
+        self.sandbox_manager.process_agent_messages()
 
-        for entity_id in entity_ids:
+        # 3. Apply environmental damage and check for starvation for all active entities
+        # Iterate over a copy of entities to safely modify `self.entities` during iteration
+        for entity_id in list(self.entities.keys()):
             entity = self.entities.get(entity_id)
-            if not entity or entity.resource_level <= 0:
-                if entity: self.remove_entity(entity_id)
+            if not entity: # Entity might have been removed by combat in process_agent_messages
                 continue
-
-            # Apply environmental damage first
+            
             self.apply_environmental_damage(entity)
-            if entity.resource_level <= 0:
-                self.remove_entity(entity_id)
-                continue
-
-            # Entity's decision-making and actions (to be implemented in entity.py)
-            entity.decide_and_act(self)
+            if entity.resource_level <= 0: # Check if died from hazard
+                continue # Already enqueued for removal
 
             # Resource consumption for sustenance
             entity.resource_level -= entity.genotype.get('sustenance_cost', 1)
@@ -252,21 +290,18 @@ class AdversarialEvolvoGrid:
             # Check for death by starvation
             if entity.resource_level <= 0:
                 print(f"Entity {entity.entity_id} starved to death.")
-                self.remove_entity(entity_id)
-                continue
+                self.enqueue_entity_for_removal(entity.entity_id)
+        
+        # 4. Remove any entities that died or were defeated in this tick
+        self.process_pending_entity_removals()
+        self.sandbox_manager.cleanup_sandboxes() # Also clean up sandboxes for removed entities
 
-            # Check for reproduction
-            if entity.resource_level >= entity.genotype.get('reproduction_threshold', 200):
-                new_entity_coords = self.get_random_empty_adjacent_cell(entity.current_coords)
-                if new_entity_coords:
-                    new_genotype = entity.genotype.copy() # Simplified for now, actual mutation later
-                    # Apply mutation here
-                    entity.resource_level -= entity.genotype.get('reproduction_cost', 100)
-                    # This part will be handled by sandbox_manager for actual spawning
-                    print(f"Entity {entity.entity_id} is ready to reproduce. New entity would spawn at {new_entity_coords}.")
-                else:
-                    # print(f"Entity {entity.entity_id} has enough resources but no empty adjacent cells to reproduce.")
-                    pass
+        # 5. Handle reproduction requests from agents
+        self.sandbox_manager.handle_reproduction_requests()
+
+        # 6. Distribute tick signal to all active agent sandboxes to prompt their decision-making
+        self.sandbox_manager.distribute_tick_signal(self.current_tick)
+
 
         print(f"--- End of Tick {self.current_tick}. Active Entities: {len(self.entities)} ---")
         if len(self.entities) == 0:
@@ -275,28 +310,38 @@ class AdversarialEvolvoGrid:
         return True
 
 if __name__ == "__main__":
-    # This is a basic test for the environment, entity interactions will be in entity.py
-    from adversarial_simulation.entity import AinekoAgent, AdversaryAgent # Assuming entity.py exists
+    from adversarial_simulation.entity import AinekoAgent, AdversaryAgent
+    from adversarial_simulation.sandbox_manager import SandboxManager
 
-    print("--- Testing AdversarialEvolvoGrid ---")
+    print("--- Testing AdversarialEvolvoGrid with SandboxManager ---")
     grid_size = (10, 10, 1) # 2D slice for easier visualization
     env = AdversarialEvolvoGrid(size=grid_size, initial_resource_density=0.15, hazard_density=0.02)
+    sandbox_manager = SandboxManager(env)
+    env.set_sandbox_manager(sandbox_manager) # Link environment to its sandbox manager
 
     # Add a couple of dummy entities
-    agent1_genotype = {'perception_range': 2, 'attack_power': 15, 'defense': 5, 'reproduction_threshold': 150, 'reproduction_cost': 70, 'resource_consumption_rate': 10, 'energy_conversion_efficiency': 1.2, 'sustenance_cost': 5, 'hazard_vulnerability': 2}
-    adv1_genotype = {'perception_range': 3, 'attack_power': 20, 'defense': 3, 'reproduction_threshold': 180, 'reproduction_cost': 80, 'resource_consumption_rate': 12, 'energy_conversion_efficiency': 1.0, 'sustenance_cost': 6, 'hazard_vulnerability': 1.5}
+    agent1_genotype = {
+        'initial_resource': 150, 'perception_range': 2, 'attack_power': 15, 'defense': 5,
+        'reproduction_threshold': 200, 'reproduction_cost': 70, 'resource_consumption_rate': 10,
+        'energy_conversion_efficiency': 1.2, 'sustenance_cost': 5, 'hazard_vulnerability': 2,
+        'resource_seeking_threshold': 50, 'mutation_rate': 0.1
+    }
+    adv1_genotype = {
+        'initial_resource': 120, 'perception_range': 3, 'attack_power': 20, 'defense': 3,
+        'reproduction_threshold': 180, 'reproduction_cost': 80, 'resource_consumption_rate': 12,
+        'energy_conversion_efficiency': 1.0, 'sustenance_cost': 6, 'hazard_vulnerability': 1.5,
+        'resource_seeking_threshold': 40, 'mutation_rate': 0.05
+    }
 
-    agent1 = AinekoAgent("Aineko_001", agent1_genotype, (0, 0, 0))
-    env.add_entity(agent1.entity_id, agent1, (0, 0, 0))
-    agent1.resource_level = 100
-
-    adv1 = AdversaryAgent("Adversary_001", adv1_genotype, (9, 9, 0))
-    env.add_entity(adv1.entity_id, adv1, (9, 9, 0))
-    adv1.resource_level = 120
-
-    adv2 = AdversaryAgent("Adversary_002", adv1_genotype, (5, 5, 0))
-    env.add_entity(adv2.entity_id, adv2, (5, 5, 0))
-    adv2.resource_level = 80
+    sandbox_manager.spawn_entity_in_sandbox(
+        "Aineko_001", CellOccupantType.AINENO_AGENT, agent1_genotype, (0,0,0)
+    )
+    sandbox_manager.spawn_entity_in_sandbox(
+        "Adversary_001", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (9,9,0)
+    )
+    sandbox_manager.spawn_entity_in_sandbox(
+        "Adversary_002", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (5,5,0)
+    )
 
     print("\nInitial Grid State (Occupants):")
     # For a 2D slice, print a simplified view
@@ -316,13 +361,12 @@ if __name__ == "__main__":
                 row_occupants.append('.')
         print(" ".join(row_occupants))
 
-    # Run a few simulation ticks
-    # NOTE: Entity actions are not fully implemented here yet,
-    # as they depend on agent_interface and entity modules.
-    # This just tests the environment's update loop and basic entity management.
-    for i in range(10):
+    max_ticks = 20
+    for i in range(max_ticks):
         if not env.run_simulation_tick():
             break
+        # Adding a small delay for readability during testing
+        # time.sleep(0.1)
 
     print("\nFinal Grid State (Occupants):")
     for x in range(grid_size[0]):
@@ -343,4 +387,7 @@ if __name__ == "__main__":
 
     print("\nRemaining Entities:")
     for eid, entity in env.entities.items():
-        print(f"- {entity.entity_id} ({entity.occupant_type.name}) at {entity.current_coords}, Resources: {entity.resource_level}")
+        print(f"- {entity.entity_id} ({entity.occupant_type.name}) at {entity.current_coords}, Resources: {entity.resource_level:.2f}")
+
+    sandbox_manager.shutdown_all()
+    print("Simulation with SandboxManager finished.")

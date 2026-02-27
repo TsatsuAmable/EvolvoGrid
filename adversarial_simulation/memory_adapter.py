@@ -66,16 +66,62 @@ class SimpleMemoryAdapter(MemoryAdapter):
 
     def query_memory(self, query: str):
         """
-        For the simple adapter, this just pretends to query and returns dummy data.
-        In a real scenario, this would execute a graph query.
+        Queries Aineko's memory system to retrieve information.
+        For the simple adapter, this will act as a context summarizer or retriever
+        based on the query, providing information from the event log and strategies.
         """
-        # print(f"[{self.agent_id}] Queried memory with: {query}")
-        # Example dummy responses
-        if "recent threats" in query:
-            return [e for e in self.event_log if e["event_type"] == "threat_detected"]
-        elif "resource locations" in query:
-            return [e for e in self.event_log if e["event_type"] == "resource_found"]
-        return {"result": f"Dummy data for query: '{query}'"}
+        # For LLM integration, this would format relevant memory content into a prompt.
+        # For now, it's a more sophisticated retrieval from the in-memory log.
+
+        results = []
+        if "events" in query.lower():
+            event_type_filter = None
+            if "threat" in query.lower():
+                event_type_filter = "threat_detected"
+            elif "resource" in query.lower():
+                event_type_filter = "resource_found"
+            elif "movement" in query.lower():
+                event_type_filter = "moved"
+
+            if event_type_filter:
+                results.extend([e for e in self.event_log if e["event_type"] == event_type_filter])
+            else:
+                results.extend(self.event_log)
+
+        if "strategies" in query.lower():
+            results.append({"strategies": self.strategies})
+
+        if not results:
+            return {"result": f"No specific data found for query: '{query}', available events count: {len(self.event_log)}"}
+        return results
+
+    def simulate_llm_reasoning(self, prompt: str):
+        """
+        Simulates an LLM call for reasoning based on a given prompt.
+        In a real scenario, this would involve calling a language model API.
+        For rapid prototyping, this provides a deterministic, rule-based response.
+        """
+        # print(f"[{self.agent_id}] LLM Reasoning Prompt: {prompt[:100]}...") # Log first 100 chars
+        prompt_lower = prompt.lower()
+        
+        # Simple rule-based "LLM" for planning
+        if "resource low" in prompt_lower and "resource_found" in prompt_lower:
+            # Extract coordinates from the "resource_found" events in the prompt
+            import re
+            match = re.search(r"'coords': \((\d+), (\d+), (\d+)\)", prompt_lower)
+            if match:
+                coords = tuple(map(int, match.groups()))
+                if coords:
+                    return {"action": "move_and_consume", "target_coords": coords}
+            return {"action": "explore_random"}
+        elif "threat_detected" in prompt_lower and "resource_level" in prompt_lower and "high" in prompt_lower:
+            return {"action": "attack_threat"}
+        elif "threat_detected" in prompt_lower and "resource_level" in prompt_lower and "low" in prompt_lower:
+            return {"action": "evade_threat"}
+        elif "resource_level" in prompt_lower and "reproduce" in prompt_lower:
+            return {"action": "reproduce"}
+        
+        return {"action": "explore_random"}
 
     def update_strategy(self, new_strategy_data: dict):
         """
