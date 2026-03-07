@@ -8,7 +8,7 @@ import random
 # Assuming these modules will be in the same adversarial_simulation package
 from adversarial_simulation.environment import AdversarialEvolvoGrid, CellOccupantType
 from adversarial_simulation.entity import AinekoAgent, AdversaryAgent
-from adversarial_simulation.memory_adapter import SimpleMemoryAdapter # Using SimpleMemoryAdapter for sandbox
+# Removed: import adversarial_simulation.memory_adapter as ma # Using SimpleMemoryAdapter for sandbox
 
 # Define a message queue for communication between sandbox and main orchestrator
 # This can be replaced by more robust IPC mechanisms like RPC, sockets, or shared memory
@@ -21,13 +21,22 @@ class SandboxMessage:
         self.payload = payload
 
 def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
-                           main_env_queue, agent_local_queue):
+                           main_env_queue, agent_local_queue, env_size, perception_range): # Added perception_range
     """
     This function represents the code that an individual agent (Aineko or Adversary)
     would run within its own "sandbox" process. It receives environment updates
     and sends actions back.
     """
-    print(f"[Sandbox {entity_id}] Process started. Entity type string received: {entity_type_str}")
+    # Ensure adversarial_simulation package is resolvable in child process
+    import sys
+    import os
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    
+    # Import SimpleMemoryAdapter directly within the child process for robustness
+    from adversarial_simulation.memory_adapter import SimpleMemoryAdapter
+
+    # print(f"[Sandbox {entity_id}] Process started. Entity type string received: {entity_type_str}") # Debug print removed
 
     # Reconstruct a local, simplified view of the environment and agent
     # In a true sandbox, the agent wouldn't have direct access to the full environment object.
@@ -39,39 +48,54 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
     # Dummy environment for the agent to call its APIs against
     # This acts as a proxy to the real environment via message queues
     class AgentLocalEnvironmentProxy:
-        def __init__(self, main_env_queue, agent_id):
+        def __init__(self, main_env_queue, agent_local_queue, agent_id, env_size, perception_range):
             self.main_env_queue = main_env_queue
+            self.agent_local_queue = agent_local_queue
             self.agent_id = agent_id
-            self.local_entity_cache = {} # Cache for entity states that agent perceives
+            self.local_entity_cache = {}
+            self._env_size = env_size
+            self._perception_range = perception_range
+            self._local_surroundings_cache = {} # New cache for perceived surroundings
 
-        def get_surrounding_cells(self, coords, perception_range):
-            # Request from main environment
-            self.main_env_queue.put(SandboxMessage(self.agent_id, "PERCEPTION_REQUEST",
-                                                   {"method": "get_surrounding_cells",
-                                                    "coords": coords, "range": perception_range}))
-            # Agent will block here waiting for response from main_env_queue.
-            # In a real async system, this would be non-blocking with callbacks.
-            while True: # Polling loop
-                try:
-                    msg = agent_local_queue.get(timeout=0.1) # Check for messages from orchestrator
-                    if msg.message_type == "PERCEPTION_RESPONSE" and msg.payload["method"] == "get_surrounding_cells":
-                        return msg.payload["data"]
-                except multiprocessing.queues.Empty:
-                    pass # Keep waiting
+        def _update_local_surroundings_cache(self, surroundings_data):
+            self._local_surroundings_cache = surroundings_data
+
+        def get_surrounding_cells(self, current_coords_from_agent, perception_range_from_agent): # Signature changed
+            # Query from local cache instead of IPC
+            # The AinekoActionAPI always passes its own current_coords to get_surrounding_cells
+            # so we use that.
+            # The _local_surroundings_cache is already keyed by absolute coordinates
+            return self._local_surroundings_cache
 
         def get_cell_state(self, coords):
-            # Request from main environment (simplified: agent only knows what it's told)
-            # For simplicity, assume agent gets its own state directly or via perception request
-            return self.get_surrounding_cells(coords, 0).get(coords, {'occupant': CellOccupantType.EMPTY})
+            # Query from local cache. This assumes get_surrounding_cells populates it enough.
+            return self._local_surroundings_cache.get(coords, {'occupant': CellOccupantType.EMPTY})
+
+        def _is_valid_coords(self, coords):
+            x, y, z = coords
+            return 0 <= x < self._env_size[0] and \
+                   0 <= y < self._env_size[1] and \
+                   0 <= z < self._env_size[2]
+
+        @property
+        def grid(self):
+            class DummyGridProperty:
+                def __init__(self, proxy_env):
+                    self._proxy_env = proxy_env
+                
+                def __getitem__(self, coords):
+                    # Direct lookup in the cached surroundings
+                    cell_state = self._proxy_env.get_cell_state(coords)
+                    return {'occupant': cell_state.get('occupant', CellOccupantType.EMPTY)}
+            return DummyGridProperty(self)
 
         def move_entity(self, entity_id, new_coords):
             self.main_env_queue.put(SandboxMessage(self.agent_id, "ACTION_REQUEST",
                                                    {"method": "move_entity",
                                                     "entity_id": entity_id, "new_coords": new_coords}))
-            # Wait for response (success/failure)
             while True:
                 try:
-                    msg = agent_local_queue.get(timeout=0.1)
+                    msg = self.agent_local_queue.get(timeout=0.1)
                     if msg.message_type == "ACTION_RESPONSE" and msg.payload["method"] == "move_entity":
                         return msg.payload["success"]
                 except multiprocessing.queues.Empty:
@@ -83,7 +107,7 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
                                                     "attacker_id": attacker_id, "defender_id": defender_id}))
             while True:
                 try:
-                    msg = agent_local_queue.get(timeout=0.1)
+                    msg = self.agent_local_queue.get(timeout=0.1)
                     if msg.message_type == "ACTION_RESPONSE" and msg.payload["method"] == "resolve_combat":
                         return msg.payload["success"], msg.payload["message"]
                 except multiprocessing.queues.Empty:
@@ -95,7 +119,7 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
                                                     "entity_id": entity_id, "target_coords": target_coords}))
             while True:
                 try:
-                    msg = agent_local_queue.get(timeout=0.1)
+                    msg = self.agent_local_queue.get(timeout=0.1)
                     if msg.message_type == "ACTION_RESPONSE" and msg.payload["method"] == "consume_resource_from_cell":
                         return msg.payload["success"], msg.payload["message"]
                 except multiprocessing.queues.Empty:
@@ -103,17 +127,13 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
 
         @property
         def entities(self):
-            # This is a hack for the entity's setup_apis.
-            # In a true proxy, the entity's own state would be passed in a separate message.
-            # Here, we assume the entity object itself is modified by the sandbox manager
-            # before each tick, so the agent has its up-to-date state.
             return {self.agent_id: self.local_entity_cache.get(self.agent_id)}
 
-    local_env_proxy = AgentLocalEnvironmentProxy(main_env_queue, entity_id)
+    local_env_proxy = AgentLocalEnvironmentProxy(main_env_queue, agent_local_queue, entity_id, env_size, genotype.get('perception_range', 1))
 
     # Initialize entity in its sandbox
     if entity_type_str == "AINENO_AGENT":
-        memory_adapter = SimpleMemoryAdapter(entity_id)
+        memory_adapter = SimpleMemoryAdapter(entity_id) # Use direct import
         entity = AinekoAgent(entity_id, genotype, initial_coords)
         entity.setup_apis(local_env_proxy, memory_adapter)
     elif entity_type_str == "ADVERSARY_AGENT":
@@ -130,19 +150,19 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
 
 
     while True:
-        # Wait for "TICK" message from the main orchestrator
         tick_message = None
         while tick_message is None:
             try:
-                msg = agent_local_queue.get(timeout=0.1) # Non-blocking check
+                msg = agent_local_queue.get(timeout=0.1)
                 if msg.message_type == "TICK":
                     tick_message = msg
+                    # Update local surroundings cache with data from TICK payload
+                    local_env_proxy._update_local_surroundings_cache(msg.payload.get("surroundings", {}))
                 elif msg.message_type == "UPDATE_STATE":
-                    # Orchestrator sends updated state of THIS entity
                     entity.resource_level = msg.payload.get("resource_level", entity.resource_level)
                     entity.current_coords = msg.payload.get("current_coords", entity.current_coords)
                     entity.fitness_score = msg.payload.get("fitness_score", entity.fitness_score)
-                    local_env_proxy.local_entity_cache[entity_id] = entity # Update cache
+                    local_env_proxy.local_entity_cache[entity_id] = entity
                 elif msg.message_type == "TERMINATE":
                     print(f"[Sandbox {entity_id}] Terminating.")
                     return # Exit process
@@ -156,48 +176,44 @@ def agent_sandbox_process(entity_id, entity_type_str, genotype, initial_coords,
                     print(f"[Sandbox {entity_id}] Received unexpected message: {msg.message_type}")
 
             except multiprocessing.queues.Empty:
-                pass # Continue waiting
+                pass
 
 
-        # Once a TICK message is received, the agent performs its decision-making and actions
         print(f"[Sandbox {entity_id}] Performing actions for tick {tick_message.payload['current_tick']}")
-        entity.decide_and_act(local_env_proxy) # Agent acts, sending requests through local_env_proxy
+        entity.decide_and_act(local_env_proxy)
 
-        # After acting, send its updated internal state back to the orchestrator
-        # This includes its current resource_level, coords, fitness, and any reproduction requests.
         main_env_queue.put(SandboxMessage(entity_id, "AGENT_STATE_UPDATE", {
             "resource_level": entity.resource_level,
             "current_coords": entity.current_coords,
             "fitness_score": entity.fitness_score,
-            "wants_to_reproduce": entity.resource_level >= entity.genotype.get('reproduction_threshold', 200) # Simplified check
+            "wants_to_reproduce": entity.resource_level >= entity.genotype.get('reproduction_threshold', 200)
         }))
 
 class SandboxManager:
     def __init__(self, environment: AdversarialEvolvoGrid):
         self.environment = environment
-        self.active_sandboxes = {} # entity_id -> {'process': Process, 'queue': Queue, 'entity_obj': Entity}
-        self.main_env_queue = multiprocessing.Queue() # For agents to send messages to main env
-        self.spawn_requests = [] # Store reproduction requests
+        self.active_sandboxes = {}
+        self.main_env_queue = multiprocessing.Queue()
+        self.spawn_requests = []
 
     def spawn_entity_in_sandbox(self, entity_id: str, entity_type: CellOccupantType, genotype: dict, initial_coords: tuple):
         if entity_id in self.active_sandboxes:
             print(f"Error: Entity {entity_id} already exists.")
             return False
 
-        agent_local_queue = multiprocessing.Queue() # For main env to send messages to this agent
+        agent_local_queue = multiprocessing.Queue()
 
-        entity_type_str = entity_type.name # Pass string to sandbox process
+        entity_type_str = entity_type.name
         print(f"[SandboxManager] Spawning {entity_id} with entity_type_str: {entity_type_str}")
 
+        perception_range = genotype.get('perception_range', 1) # Get perception range from genotype
         process = multiprocessing.Process(
             target=agent_sandbox_process,
             args=(entity_id, entity_type_str, genotype, initial_coords,
-                  self.main_env_queue, agent_local_queue)
+                  self.main_env_queue, agent_local_queue, self.environment.size, perception_range) # Pass perception_range
         )
         process.start()
 
-        # Add the entity object to the main environment's registry immediately
-        # (its decision-making will be handled by the sandbox process)
         if entity_type.name == "AINENO_AGENT":
             entity_obj = AinekoAgent(entity_id, genotype, initial_coords)
         elif entity_type.name == "ADVERSARY_AGENT":
@@ -207,15 +223,12 @@ class SandboxManager:
             process.terminate()
             return False
 
-        # Note: The entity_obj in the main environment doesn't have its APIs set up,
-        # because its API calls are proxied through the sandbox process.
-        # Its state (resource_level, coords etc.) will be updated via messages from the sandbox.
         self.environment.add_entity(entity_id, entity_obj, initial_coords)
 
         self.active_sandboxes[entity_id] = {
             'process': process,
             'queue': agent_local_queue,
-            'entity_obj': entity_obj # Reference to the entity object in main env's registry
+            'entity_obj': entity_obj
         }
         print(f"Sandbox for {entity_id} spawned.")
         return True
@@ -223,20 +236,19 @@ class SandboxManager:
     def terminate_sandbox(self, entity_id: str):
         if entity_id in self.active_sandboxes:
             sandbox = self.active_sandboxes.pop(entity_id)
-            sandbox['queue'].put(SandboxMessage(None, "TERMINATE", {})) # Signal termination
-            sandbox['process'].join(timeout=1) # Give it a moment to terminate gracefully
+            sandbox['queue'].put(SandboxMessage(None, "TERMINATE", {}))
+            sandbox['process'].join(timeout=1)
             if sandbox['process'].is_alive():
                 sandbox['process'].terminate()
                 print(f"Sandbox for {entity_id} force-terminated.")
             else:
                 print(f"Sandbox for {entity_id} terminated gracefully.")
 
-            self.environment.remove_entity(entity_id) # Remove from environment as well
+            self.environment.remove_entity(entity_id)
             return True
         return False
 
     def process_agent_messages(self):
-        # Process all messages from agents before the main environment tick
         messages_to_process = []
         while not self.main_env_queue.empty():
             try:
@@ -245,25 +257,29 @@ class SandboxManager:
             except multiprocessing.queues.Empty:
                 break
 
-        # print(f"Processing {len(messages_to_process)} agent messages.")
         for msg in messages_to_process:
             if msg.message_type == "PERCEPTION_REQUEST":
-                # Handle perception requests from agents
+                # PERCEPTION_REQUESTS are no longer expected for get_surrounding_cells or get_cell_state
+                # because this data is now bundled in the TICK message.
+                # If we get one, it's an old or unexpected request.
+                print(f"Warning: Received unexpected PERCEPTION_REQUEST '{msg.payload['method']}' from {msg.sender_id}. This should be handled by local cache.")
+                # For now, respond as before to avoid blocking the agent, but this should be removed later.
                 entity_obj = self.active_sandboxes.get(msg.sender_id, {}).get('entity_obj')
                 if not entity_obj: continue
-
                 method = msg.payload["method"]
+                data = {}
                 if method == "get_surrounding_cells":
                     coords = msg.payload["coords"]
                     perception_range = msg.payload["range"]
                     data = self.environment.get_surrounding_cells(coords, perception_range)
-                    # Respond to the agent's local queue
-                    self.active_sandboxes[msg.sender_id]['queue'].put(
-                        SandboxMessage("Orchestrator", "PERCEPTION_RESPONSE",
-                                       {"method": method, "data": data})
-                    )
+                elif method == "get_cell_state":
+                    coords = msg.payload["coords"]
+                    data = self.environment.get_cell_state(coords)
+                self.active_sandboxes[msg.sender_id]['queue'].put(
+                    SandboxMessage("Orchestrator", "PERCEPTION_RESPONSE",
+                                   {"method": method, "data": data})
+                )
             elif msg.message_type == "ACTION_REQUEST":
-                # Handle action requests from agents
                 entity_obj = self.active_sandboxes.get(msg.sender_id, {}).get('entity_obj')
                 if not entity_obj: continue
 
@@ -273,10 +289,9 @@ class SandboxManager:
                 if method == "move_entity":
                     success = self.environment.move_entity(msg.payload["entity_id"], msg.payload["new_coords"])
                     if success:
-                        entity_obj.current_coords = msg.payload["new_coords"] # Update orchestrator's view immediately
+                        entity_obj.current_coords = msg.payload["new_coords"]
                 elif method == "resolve_combat":
                     success, message = self.environment.resolve_combat(msg.payload["attacker_id"], msg.payload["defender_id"])
-                    # If defender was defeated, it's removed by environment, so we need to terminate its sandbox
                     if success and "defeated" in message:
                         self.terminate_sandbox(msg.payload["defender_id"])
                 elif method == "consume_resource_from_cell":
@@ -287,18 +302,16 @@ class SandboxManager:
                                    {"method": method, "success": success, "message": message})
                 )
             elif msg.message_type == "AGENT_STATE_UPDATE":
-                # Update the main environment's entity object with latest state from sandbox
                 entity_id = msg.sender_id
                 if entity_id in self.active_sandboxes:
                     entity_obj = self.active_sandboxes[entity_id]['entity_obj']
                     entity_obj.resource_level = msg.payload["resource_level"]
                     entity_obj.current_coords = msg.payload["current_coords"]
                     entity_obj.fitness_score = msg.payload["fitness_score"]
-                    # If agent wants to reproduce, add to spawn requests
                     if msg.payload["wants_to_reproduce"]:
                         self.spawn_requests.append({
                             "parent_id": entity_id,
-                            "genotype": entity_obj.genotype.copy(), # Pass a copy
+                            "genotype": entity_obj.genotype.copy(),
                             "entity_type": entity_obj.occupant_type
                         })
             else:
@@ -306,33 +319,36 @@ class SandboxManager:
 
 
     def distribute_tick_signal(self, current_tick):
-        # Send tick signal to all active sandboxes
         for entity_id, sandbox in list(self.active_sandboxes.items()):
-            # Also send the entity's current state from the orchestrator's perspective
-            # so the sandbox process has an up-to-date internal representation of itself.
             entity_obj = sandbox['entity_obj']
+            
+            # Fetch relevant surroundings for the agent
+            perception_range = entity_obj.genotype.get('perception_range', 1) # Get perception range from entity
+            surroundings_data = self.environment.get_surrounding_cells(entity_obj.current_coords, perception_range)
+
+            # Send UPDATE_STATE and bundled PERCEPTION_DATA
             sandbox['queue'].put(SandboxMessage("Orchestrator", "UPDATE_STATE", {
                 "resource_level": entity_obj.resource_level,
                 "current_coords": entity_obj.current_coords,
                 "fitness_score": entity_obj.fitness_score,
             }))
+            sandbox['queue'].put(SandboxMessage("Orchestrator", "PERCEPTION_DATA", {
+                "surroundings": surroundings_data
+            }))
             sandbox['queue'].put(SandboxMessage("Orchestrator", "TICK", {"current_tick": current_tick}))
 
     def handle_reproduction_requests(self):
         new_spawn_requests = list(self.spawn_requests)
-        self.spawn_requests = [] # Clear for next tick
+        self.spawn_requests = []
 
         for req in new_spawn_requests:
             parent_id = req["parent_id"]
             parent_entity = self.environment.entities.get(parent_id)
             if not parent_entity or parent_entity.resource_level < parent_entity.genotype.get('reproduction_threshold', 200):
-                # Parent died or no longer has resources, skip reproduction
                 continue
 
             new_genotype = req["genotype"]
-            # Apply mutation to the new genotype
             mutation_rate = new_genotype.get('mutation_rate', 0.05)
-            # Create a dummy entity to use its mutation method
             dummy_entity = AinekoAgent(f"temp_mutator_{uuid.uuid4()}", new_genotype, (0,0,0))
             dummy_entity.apply_mutation(mutation_rate)
             mutated_genotype = dummy_entity.genotype
@@ -350,7 +366,7 @@ class SandboxManager:
 
     def cleanup_sandboxes(self):
         for entity_id in list(self.active_sandboxes.keys()):
-            if entity_id not in self.environment.entities: # If entity is removed from environment
+            if entity_id not in self.environment.entities:
                 self.terminate_sandbox(entity_id)
 
     def shutdown_all(self):
@@ -361,7 +377,6 @@ class SandboxManager:
 
 
 if __name__ == "__main__":
-    # Basic test of SandboxManager
     print("--- Testing SandboxManager ---")
     grid_size = (10, 10, 1)
     env = AdversarialEvolvoGrid(size=grid_size, initial_resource_density=0.15, hazard_density=0.02)

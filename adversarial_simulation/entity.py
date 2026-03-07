@@ -215,7 +215,12 @@ class AdversaryAgent(Entity):
                 dy = target_aineiko_coords[1] - self.current_coords[1]
                 dz = target_aineiko_coords[2] - self.current_coords[2]
                 direction = (np.sign(dx), np.sign(dy), np.sign(dz))
-                self.action_api.move(direction)
+                # Validate and execute move
+                if self.action_api.move(direction):
+                    pass
+                else:
+                    # Fallback to a valid random move if direct move towards target is blocked
+                    self.action_api.move(self.action_api._get_valid_random_direction_vector(self.current_coords))
             return
 
         # If no Aineko, look for resources if low
@@ -231,9 +236,12 @@ class AdversaryAgent(Entity):
                         dy = coords[1] - self.current_coords[1]
                         dz = coords[2] - self.current_coords[2]
                         direction = (np.sign(dx), np.sign(dy), np.sign(dz))
-                        if not self.action_api.move(direction):
-                             # If cannot move in desired direction, try a random one
-                            self.action_api.move(self._get_random_direction())
+                        # Validate and execute move
+                        if self.action_api.move(direction):
+                            pass
+                        else:
+                            # Fallback to a valid random move if direct move towards target is blocked
+                            self.action_api.move(self.action_api._get_valid_random_direction_vector(self.current_coords))
                     resource_found = True
                     break
             if resource_found:
@@ -241,10 +249,33 @@ class AdversaryAgent(Entity):
 
         # If no Aineko or resource need, explore or reproduce
         if my_state['resource_level'] > self.genotype.get('reproduction_threshold', 180):
-            self.action_api.reproduce() # Signify intent to reproduce
-
-        # Default action: random movement
-        self.action_api.move(self._get_random_direction())
+            # Adversaries don't have _get_valid_random_direction_vector in their ActionAPI
+            # so we'll need to duplicate the logic or enhance ActionAPI to provide it.
+            # For now, simply signal intent. Actual reproduction check is in environment.py
+            self.action_api.reproduce()
+            return # Action taken
+        
+        # Default action: random movement (now with validation)
+        # Adversaries need a valid random direction function available in their ActionAPI context.
+        # Since _get_valid_random_direction_vector is Aineko-specific, we need to add a generic one.
+        # For rapid prototyping, I will temporarily make _get_valid_random_direction_vector a method of ActionAPI
+        # and then override it for Aineko, or directly duplicate a simplified version here.
+        # To avoid over-complicating ActionAPI for all entities, I will make a generic version here.
+        
+        # --- Temporarily duplicated valid random movement logic for Adversary ---
+        valid_moves = []
+        for dx, dy, dz in [(x, y, z) for x in [-1, 0, 1] for y in [-1, 0, 1] for z in [-1, 0, 1] if not (x==0 and y==0 and z==0)]:
+            new_coords = (self.current_coords[0] + dx, self.current_coords[1] + dy, self.current_coords[2] + dz)
+            if self.perception_api.environment._is_valid_coords(new_coords):
+                if self.perception_api.environment.grid[new_coords]['occupant'] in [CellOccupantType.EMPTY, CellOccupantType.RESOURCE_NODE]:
+                    valid_moves.append((dx, dy, dz))
+        
+        if valid_moves:
+            random_direction = random.choice(valid_moves)
+        else:
+            random_direction = (0,0,0) # Stay put if no valid moves around
+        
+        self.action_api.move(random_direction)
 
 if __name__ == '__main__':
     # Test individual entities (requires a dummy environment and memory adapter)

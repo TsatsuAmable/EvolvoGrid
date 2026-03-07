@@ -1,13 +1,9 @@
 from abc import ABC, abstractmethod
-from enum import Enum
+import random # Import random for _get_random_direction
+import numpy as np # Import numpy for norm calculation
 
-class CellOccupantType(Enum):
-    EMPTY = 0
-    AINENO_AGENT = 1
-    ADVERSARY_AGENT = 2
-    NEUTRAL_ORGANISM = 3
-    RESOURCE_NODE = 4
-    HAZARD = 5
+# Import CellOccupantType from environment.py to ensure shared definition
+from adversarial_simulation.environment import CellOccupantType, Direction
 
 class PerceptionAPI(ABC):
     """
@@ -99,17 +95,20 @@ class ActionAPI(ABC):
         pass
 
 class SimulatedPerceptionAPI(PerceptionAPI):
+    # Base class for agents that *do* need to make IPC calls for perception if not Aineko.
+    # We will let Aineko override these to use local cache.
     def get_surrounding_cells(self, perception_range: int):
+        # This will still trigger IPC in the AgentLocalEnvironmentProxy
         entity = self.environment.entities.get(self.entity_id)
         if not entity:
             return {}
         return self.environment.get_surrounding_cells(entity.current_coords, perception_range)
 
     def get_my_state(self):
+        # This will still trigger local cache lookup in the AgentLocalEnvironmentProxy
         entity = self.environment.entities.get(self.entity_id)
         if not entity:
             return {}
-        # Return a copy to prevent external modification of entity's internal state
         return {
             'entity_id': entity.entity_id,
             'occupant_type': entity.occupant_type,
@@ -179,6 +178,26 @@ class AinekoPerceptionAPI(SimulatedPerceptionAPI):
         super().__init__(environment, entity_id)
         self.memory_adapter = memory_adapter
 
+    def get_surrounding_cells(self, perception_range: int): # The actual range might not be used, but needed for compatibility
+        # Directly return the locally cached surroundings data from the proxy
+        return self.environment.get_surrounding_cells(None, None) # Pass None to signify parameters are ignored by proxy
+
+    def get_my_state(self):
+        # Retrieve agent's own state from the local_entity_cache in the AgentLocalEnvironmentProxy
+        # which is held by self.environment
+        entity_obj_in_proxy = self.environment.entities.get(self.entity_id)
+        if entity_obj_in_proxy:
+            # We need to return a dictionary copy of the entity's relevant state
+            return {
+                'entity_id': entity_obj_in_proxy.entity_id,
+                'occupant_type': entity_obj_in_proxy.occupant_type,
+                'resource_level': entity_obj_in_proxy.resource_level,
+                'current_coords': entity_obj_in_proxy.current_coords,
+                'genotype': entity_obj_in_proxy.genotype.copy(),
+                'fitness_score': entity_obj_in_proxy.fitness_score
+            }
+        return {}
+
     def get_my_memory(self, query: str):
         """
         Aineko-specific: Queries its own graph ontological memory.
@@ -191,6 +210,21 @@ class AinekoActionAPI(SimulatedActionAPI):
     def __init__(self, environment, entity_id, memory_adapter):
         super().__init__(environment, entity_id)
         self.memory_adapter = memory_adapter
+    
+    def _get_valid_random_direction_vector(self, current_coords):
+        valid_moves = []
+        # Access self.environment._is_valid_coords directly
+        for dx, dy, dz in [(x, y, z) for x in [-1, 0, 1] for y in [-1, 0, 1] for z in [-1, 0, 1] if not (x==0 and y==0 and z==0)]:
+            new_coords = (current_coords[0] + dx, current_coords[1] + dy, current_coords[2] + dz)
+            # Use self.environment._is_valid_coords directly
+            if self.environment._is_valid_coords(new_coords):
+                # Allow movement onto empty cells, or cells with resources
+                if self.environment.grid[new_coords]['occupant'] in [CellOccupantType.EMPTY, CellOccupantType.RESOURCE_NODE]:
+                    valid_moves.append((dx, dy, dz))
+        
+        if valid_moves:
+            return random.choice(valid_moves)
+        return (0,0,0) # Stay put if no valid moves around
 
     def log_event_to_memory(self, event_type: str, details: dict):
         """
@@ -244,4 +278,47 @@ class AinekoActionAPI(SimulatedActionAPI):
         # Simulate LLM reasoning
         planned_action = self.memory_adapter.simulate_llm_reasoning(full_prompt)
         print(f"Agent {self.entity_id} planned action: {planned_action}")
+
+        # Post-process planned movement action for validity
+        action_type = planned_action.get("action")
+        current_coords = my_state.get('current_coords')
+
+        if action_type == "explore_random" or action_type == "move_to_target":
+            # If LLM suggests random exploration or moving without a specific direction,
+            # ensure the move is valid using _get_valid_random_direction_vector
+            if "direction" not in planned_action or not self.environment._is_valid_coords(
+                (current_coords[0] + planned_action["direction"][0],
+                 current_coords[1] + planned_action["direction"][1],
+                 current_coords[2] + planned_action["direction"][2])
+            ):
+                valid_direction = self._get_valid_random_direction_vector(current_coords)
+                planned_action["direction"] = valid_direction
+                print(f"Aineko {self.entity_id} adjusted planned random/invalid move to valid: {valid_direction}")
+        
+        elif (action_type == "move_and_consume" or action_type == "attack_threat") and "target_coords" in planned_action:
+            target_coords = planned_action["target_coords"]
+            # Check if target itself is out of bounds
+            if not self.environment._is_valid_coords(target_coords):
+                print(f"Warning: LLM planned action to out-of-bounds target {target_coords}. Falling back to random exploration.")
+                valid_direction = self._get_valid_random_direction_vector(current_coords)
+                return {"action": "explore_random", "direction": valid_direction}
+            
+            # Calculate direction towards target
+            dx = target_coords[0] - current_coords[0]
+            dy = target_coords[1] - current_coords[1]
+            dz = target_coords[2] - current_coords[2]
+            direction_vector = (np.sign(dx), np.sign(dy), np.sign(dz)) # Simple step towards target
+
+            # Check if this single step is valid
+            new_coords_attempt = (current_coords[0] + direction_vector[0],
+                                  current_coords[1] + direction_vector[1],
+                                  current_coords[2] + direction_vector[2])
+            
+            if not self.environment._is_valid_coords(new_coords_attempt):
+                 print(f"Warning: LLM planned move step towards {target_coords} is out-of-bounds. Falling back to random exploration.")
+                 valid_direction = self._get_valid_random_direction_vector(current_coords)
+                 return {"action": "explore_random", "direction": valid_direction}
+            
+            planned_action["direction"] = direction_vector
+
         return planned_action

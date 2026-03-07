@@ -38,7 +38,10 @@ class Direction(Enum):
 class AdversarialEvolvoGrid:
     def __init__(self, size=(100, 100, 100), initial_resource_density=0.1, hazard_density=0.01):
         self.size = size
-        self.grid = np.full(size, {'occupant': CellOccupantType.EMPTY, 'entity_id': None, 'resource_level': 0, 'env_factors': {}}, dtype=object)
+        # Correct initialization: ensure each cell has its own distinct dictionary
+        self.grid = np.empty(size, dtype=object)
+        for index in np.ndindex(size):
+            self.grid[index] = {'occupant': CellOccupantType.EMPTY, 'entity_id': None, 'resource_level': 0, 'env_factors': {}}
         self.entities = {} # entity_id -> entity_object (these are the main orchestrator's view of entities)
         self.current_tick = 0
         self.sandbox_manager = None # Will be initialized externally or passed in
@@ -115,18 +118,43 @@ class AdversarialEvolvoGrid:
                0 <= y < self.size[1] and \
                0 <= z < self.size[2]
 
+    def get_random_empty_cell(self):
+        empty_cells = []
+        total_cells = np.prod(self.size)
+        for x in range(self.size[0]):
+            for y in range(self.size[1]):
+                for z in range(self.size[2]):
+                    coords = (x, y, z)
+                    if self.grid[coords]['occupant'] == CellOccupantType.EMPTY:
+                        empty_cells.append(coords)
+        
+        # print(f"[DEBUG get_random_empty_cell] Total cells: {total_cells}, Found empty cells: {len(empty_cells)}") # Debug print removed
+
+        if empty_cells:
+            return random.choice(empty_cells)
+        return None # No empty cells available
+
     def add_entity(self, entity_id, entity_obj, initial_coords):
         if not self._is_valid_coords(initial_coords):
             print(f"Error: Initial coordinates {initial_coords} for entity {entity_id} are out of bounds.")
             return False
-        if self.grid[initial_coords]['occupant'] != CellOccupantType.EMPTY:
-            print(f"Error: Cell {initial_coords} is already occupied when adding entity {entity_id}.")
-            return False
+        
+        target_coords = initial_coords
+        if self.grid[target_coords]['occupant'] != CellOccupantType.EMPTY:
+            # If initial_coords is occupied, find an arbitrary empty cell
+            empty_alternative = self.get_random_empty_cell()
+            if empty_alternative:
+                target_coords = empty_alternative
+                print(f"Warning: Requested initial coords {initial_coords} for {entity_id} was occupied. Placing at random empty cell {target_coords} instead.")
+            else:
+                print(f"Error: No empty cell available anywhere in the grid for entity {entity_id}.")
+                return False
 
         self.entities[entity_id] = entity_obj
-        self.set_cell_occupant(initial_coords, entity_obj.occupant_type, entity_id)
-        entity_obj.current_coords = initial_coords # Ensure the entity_obj in main env has correct coords
-        print(f"Added entity {entity_id} ({entity_obj.occupant_type.name}) at {initial_coords} to environment.")
+        # Crucially, update the entity_obj's current_coords with the actual placement
+        entity_obj.current_coords = target_coords 
+        self.set_cell_occupant(target_coords, entity_obj.occupant_type, entity_id)
+        print(f"Added entity {entity_id} ({entity_obj.occupant_type.name}) at {target_coords} to environment (originally requested {initial_coords if target_coords != initial_coords else 'as requested'}).")
         return True
 
     def remove_entity(self, entity_id):
@@ -314,33 +342,33 @@ if __name__ == "__main__":
     from adversarial_simulation.sandbox_manager import SandboxManager
 
     print("--- Testing AdversarialEvolvoGrid with SandboxManager ---")
-    grid_size = (10, 10, 1) # 2D slice for easier visualization
-    env = AdversarialEvolvoGrid(size=grid_size, initial_resource_density=0.15, hazard_density=0.02)
+    grid_size = (20, 20, 1) # Increased grid size for debugging placement issues
+    env = AdversarialEvolvoGrid(size=grid_size, initial_resource_density=0.05, hazard_density=0.01) # Reduced density
     sandbox_manager = SandboxManager(env)
     env.set_sandbox_manager(sandbox_manager) # Link environment to its sandbox manager
 
     # Add a couple of dummy entities
     agent1_genotype = {
-        'initial_resource': 150, 'perception_range': 2, 'attack_power': 15, 'defense': 5,
-        'reproduction_threshold': 200, 'reproduction_cost': 70, 'resource_consumption_rate': 10,
-        'energy_conversion_efficiency': 1.2, 'sustenance_cost': 5, 'hazard_vulnerability': 2,
+        'initial_resource': 250, 'perception_range': 2, 'attack_power': 15, 'defense': 5,
+        'reproduction_threshold': 300, 'reproduction_cost': 70, 'resource_consumption_rate': 10,
+        'energy_conversion_efficiency': 1.2, 'sustenance_cost': 2, 'hazard_vulnerability': 2, # Reduced sustenance_cost
         'resource_seeking_threshold': 50, 'mutation_rate': 0.1
     }
     adv1_genotype = {
-        'initial_resource': 120, 'perception_range': 3, 'attack_power': 20, 'defense': 3,
-        'reproduction_threshold': 180, 'reproduction_cost': 80, 'resource_consumption_rate': 12,
-        'energy_conversion_efficiency': 1.0, 'sustenance_cost': 6, 'hazard_vulnerability': 1.5,
+        'initial_resource': 200, 'perception_range': 3, 'attack_power': 20, 'defense': 3,
+        'reproduction_threshold': 250, 'reproduction_cost': 80, 'resource_consumption_rate': 12,
+        'energy_conversion_efficiency': 1.0, 'sustenance_cost': 3, 'hazard_vulnerability': 1.5, # Reduced sustenance_cost
         'resource_seeking_threshold': 40, 'mutation_rate': 0.05
     }
 
     sandbox_manager.spawn_entity_in_sandbox(
-        "Aineko_001", CellOccupantType.AINENO_AGENT, agent1_genotype, (0,0,0)
+        "Aineko_001", CellOccupantType.AINENO_AGENT, agent1_genotype, (2,2,0) # Changed spawn point
     )
     sandbox_manager.spawn_entity_in_sandbox(
-        "Adversary_001", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (9,9,0)
+        "Adversary_001", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (17,17,0) # Changed spawn point
     )
     sandbox_manager.spawn_entity_in_sandbox(
-        "Adversary_002", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (5,5,0)
+        "Adversary_002", CellOccupantType.ADVERSARY_AGENT, adv1_genotype, (10,10,0) # Changed spawn point
     )
 
     print("\nInitial Grid State (Occupants):")
